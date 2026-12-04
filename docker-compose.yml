@@ -1,0 +1,20 @@
+services:
+  smartdesk-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: smartdesk-ai-agent
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      - DATABASE_PATH=/app/data/smartdesk.db
+      - EMBEDDINGS_CACHE_PATH=/app/data/docs_embeddings.json
+    volumes:
+      - smartdesk_data:/app/data
+      - ./docs:/app/docs:ro
+    restart: unless-stopped
+
+volumes:
+  smartdesk_data:

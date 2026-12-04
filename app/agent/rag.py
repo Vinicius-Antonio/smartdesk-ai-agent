@@ -57,7 +57,11 @@ def split_markdown_sections(filename: str, text: str) -> list[tuple[str, str]]:
     for line in lines:
         if line.startswith("## "):
             body = "\n".join(current_lines).strip()
-            if body and not body.startswith("# ") or (body and len(current_lines) > 1):
+            has_content = any(
+                item.strip() and not item.startswith("# ")
+                for item in current_lines
+            )
+            if body and has_content:
                 sections.append((current_title, body))
             current_title = line.lstrip("#").strip()
             current_lines = [line]
