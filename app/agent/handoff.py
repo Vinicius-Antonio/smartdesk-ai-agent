@@ -4,6 +4,7 @@ from google import genai
 from google.genai import types
 
 from app.schemas.chat import HandoffSummary, SessionMessage
+from app.security import call_with_retry, extract_token_usage, mask_pii
 
 HANDOFF_SYSTEM_PROMPT = (
     "Você é um supervisor de atendimento preparando um resumo executivo para um atendente humano. "
@@ -15,9 +16,16 @@ HANDOFF_SYSTEM_PROMPT = (
 class HandoffGenerator:
     """Gera `HandoffSummary` estruturado a partir das últimas mensagens da sessão."""
 
-    def __init__(self, client: genai.Client, model: str = "gemini-2.5-flash") -> None:
+    def __init__(
+        self,
+        client: genai.Client,
+        model: str = "gemini-2.5-flash",
+        max_retries: int = 2,
+    ) -> None:
         self.client = client
         self.model = model
+        self.max_retries = max_retries
+        self.last_usage: tuple[int, int, int] = (0, 0, 0)
 
     def generate_summary(
         self,
@@ -27,8 +35,9 @@ class HandoffGenerator:
         detected_sentiment: str = "NEUTRO",
     ) -> HandoffSummary:
         """Sintetiza o contexto da conversa para entrega imediata ao atendente humano."""
+        self.last_usage = (0, 0, 0)
         transcript = "\n".join(
-            f"[{msg.role.upper()}] {msg.content}"
+            f"[{msg.role.upper()}] {mask_pii(msg.content)}"
             for msg in recent_messages
         )
         entities_hint = ", ".join(fallback_entities or []) or "nenhuma"
@@ -39,16 +48,20 @@ class HandoffGenerator:
             f"Histórico das últimas mensagens:\n{transcript}"
         )
 
-        response = self.client.models.generate_content(
-            model=self.model,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=HANDOFF_SYSTEM_PROMPT,
-                temperature=0.0,
-                response_mime_type="application/json",
-                response_schema=HandoffSummary,
+        response = call_with_retry(
+            lambda: self.client.models.generate_content(
+                model=self.model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=HANDOFF_SYSTEM_PROMPT,
+                    temperature=0.0,
+                    response_mime_type="application/json",
+                    response_schema=HandoffSummary,
+                ),
             ),
+            max_retries=self.max_retries,
         )
+        self.last_usage = extract_token_usage(response)
 
         if getattr(response, "parsed", None) is not None:
             parsed = response.parsed

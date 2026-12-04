@@ -1,11 +1,12 @@
-"""Aplicação FastAPI do Orquestrador Conversacional SmartDesk AI Agent."""
+"""Aplicação FastAPI assíncrona do Orquestrador Conversacional SmartDesk AI Agent."""
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from google import genai
 
@@ -17,6 +18,7 @@ from app.agent.tools import ToolsAgent
 from app.config import Settings, get_settings
 from app.database.session_store import SessionStore
 from app.schemas.chat import SessionDetailResponse, WebhookRequest, WebhookResponse
+from app.security import verify_webhook_security
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +37,7 @@ def build_orchestrator(settings: Settings) -> tuple[SessionStore, KnowledgeBaseR
         generation_model=settings.gemini_model,
         embedding_model=settings.gemini_embedding_model,
         similarity_threshold=settings.rag_similarity_threshold,
+        max_retries=settings.llm_max_retries,
     )
 
     if settings.app_env != "test":
@@ -44,10 +47,21 @@ def build_orchestrator(settings: Settings) -> tuple[SessionStore, KnowledgeBaseR
         except Exception as exc:
             logger.warning("Falha ao inicializar índice RAG no startup: %s", exc)
 
-    # Em runtime sem chave válida, os agentes só serão acionados se o cliente for injetado/mockado
-    router = IntentRouter(client=client, model=settings.gemini_model)  # type: ignore[arg-type]
-    tools_agent = ToolsAgent(client=client, model=settings.gemini_model)  # type: ignore[arg-type]
-    handoff_generator = HandoffGenerator(client=client, model=settings.gemini_model)  # type: ignore[arg-type]
+    router = IntentRouter(
+        client=client,  # type: ignore[arg-type]
+        model=settings.gemini_model,
+        max_retries=settings.llm_max_retries,
+    )
+    tools_agent = ToolsAgent(
+        client=client,  # type: ignore[arg-type]
+        model=settings.gemini_model,
+        max_retries=settings.llm_max_retries,
+    )
+    handoff_generator = HandoffGenerator(
+        client=client,  # type: ignore[arg-type]
+        model=settings.gemini_model,
+        max_retries=settings.llm_max_retries,
+    )
 
     orchestrator = SmartDeskOrchestrator(
         store=store,
@@ -64,8 +78,10 @@ def build_orchestrator(settings: Settings) -> tuple[SessionStore, KnowledgeBaseR
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Inicializa recursos compartilhados na subida da aplicação FastAPI."""
     settings = get_settings()
+    if not hasattr(app.state, "settings"):
+        app.state.settings = settings
     if not hasattr(app.state, "orchestrator"):
-        store, rag, orchestrator = build_orchestrator(settings)
+        store, rag, orchestrator = await asyncio.to_thread(build_orchestrator, settings)
         app.state.store = store
         app.state.rag = rag
         app.state.orchestrator = orchestrator
@@ -75,7 +91,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(
     title="SmartDesk AI Agent",
     description="Orquestrador de Atendimento Conversacional Omnichannel com FastAPI e Google Gemini",
-    version="0.1.0",
+    version="0.2.0",
     lifespan=lifespan,
 )
 
@@ -94,39 +110,50 @@ async def global_exception_handler(request: Request, exc: Exception) -> JSONResp
 
 
 @app.get("/health", tags=["Operação"])
-def health_check(request: Request) -> dict[str, Any]:
+async def health_check(request: Request) -> dict[str, Any]:
     """Verifica saúde da API, conectividade SQLite e status da base RAG."""
     store: SessionStore = request.app.state.store
     rag: KnowledgeBaseRAG = request.app.state.rag
+    db_ok = await asyncio.to_thread(store.ping)
     return {
         "status": "ok",
-        "database": "ok" if store.ping() else "error",
+        "database": "ok" if db_ok else "error",
         "rag_chunks_loaded": len(rag.chunks),
     }
 
 
-@app.post("/webhook/message", response_model=WebhookResponse, tags=["Webhook"])
-def receive_webhook_message(
+@app.post(
+    "/webhook/message",
+    response_model=WebhookResponse,
+    dependencies=[Depends(verify_webhook_security)],
+    tags=["Webhook"],
+)
+async def receive_webhook_message(
     payload: WebhookRequest,
     request: Request,
 ) -> WebhookResponse:
     """Recebe mensagem do canal omnichannel e executa um turno de orquestração."""
     orchestrator: SmartDeskOrchestrator = request.app.state.orchestrator
-    return orchestrator.process_message(payload)
+    return await orchestrator.process_message_async(payload)
 
 
-@app.get("/sessions/{session_id}", response_model=SessionDetailResponse, tags=["Sessões"])
-def get_session_details(session_id: str, request: Request) -> SessionDetailResponse:
+@app.get(
+    "/sessions/{session_id}",
+    response_model=SessionDetailResponse,
+    dependencies=[Depends(verify_webhook_security)],
+    tags=["Sessões"],
+)
+async def get_session_details(session_id: str, request: Request) -> SessionDetailResponse:
     """Consulta o estado atual e o histórico completo de uma sessão."""
     store: SessionStore = request.app.state.store
-    session = store.get_session(session_id)
+    session = await asyncio.to_thread(store.get_session, session_id)
     if session is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Sessão '{session_id}' não encontrada.",
         )
 
-    messages = store.get_recent_messages(session_id, limit=100)
+    messages = await asyncio.to_thread(store.get_recent_messages, session_id, 100)
     return SessionDetailResponse(
         session_id=session.session_id,
         status=session.status,
@@ -136,11 +163,16 @@ def get_session_details(session_id: str, request: Request) -> SessionDetailRespo
     )
 
 
-@app.post("/sessions/{session_id}/reset", response_model=SessionDetailResponse, tags=["Sessões"])
-def reset_session_state(session_id: str, request: Request) -> SessionDetailResponse:
+@app.post(
+    "/sessions/{session_id}/reset",
+    response_model=SessionDetailResponse,
+    dependencies=[Depends(verify_webhook_security)],
+    tags=["Sessões"],
+)
+async def reset_session_state(session_id: str, request: Request) -> SessionDetailResponse:
     """Reinicia a sessão para status `BOT`, zerando fallbacks e limpando o histórico."""
     store: SessionStore = request.app.state.store
-    session = store.reset_session(session_id)
+    session = await asyncio.to_thread(store.reset_session, session_id)
     return SessionDetailResponse(
         session_id=session.session_id,
         status=session.status,

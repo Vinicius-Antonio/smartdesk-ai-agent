@@ -51,6 +51,20 @@ class Settings(BaseSettings):
         ge=1,
         description="Limite de falhas consecutivas antes do transbordo humano automático.",
     )
+    llm_max_retries: int = Field(
+        default=2,
+        ge=0,
+        le=5,
+        description="Quantidade máxima de retentativas para falhas transitórias na API Gemini.",
+    )
+    webhook_api_key: str = Field(
+        default="",
+        description="Chave opcional exigida no header X-API-Key das rotas protegidas.",
+    )
+    webhook_hmac_secret: str = Field(
+        default="",
+        description="Segredo opcional para validação HMAC-SHA256 no header X-Webhook-Signature.",
+    )
     app_env: Literal["development", "production", "test"] = Field(
         default="development",
         description="Ambiente atual de execução.",

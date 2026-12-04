@@ -31,6 +31,10 @@ class WebhookRequest(BaseModel):
         min_length=1,
         description="Texto enviado pelo usuário",
     )
+    message_id: str | None = Field(
+        default=None,
+        description="Identificador único opcional do evento para garantir idempotência",
+    )
 
 
 class IntentClassification(BaseModel):
@@ -69,6 +73,9 @@ class TelemetryData(BaseModel):
     fallback_count: int
     handoff_triggered: bool
     latency_ms: int
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
 
 
 class WebhookResponse(BaseModel):

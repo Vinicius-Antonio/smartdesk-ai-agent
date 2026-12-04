@@ -1,8 +1,10 @@
 # SmartDesk AI Agent
 
+[![CI](https://github.com/Vinicius-Antonio/smartdesk-ai-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/Vinicius-Antonio/smartdesk-ai-agent/actions/workflows/ci.yml)
+
 Orquestrador de Atendimento Conversacional Omnichannel construído em **Python 3.11+**, **FastAPI** e **Google Gemini (`google-genai`)**, simulando o núcleo decisório de um Contato Inteligente (estilo plataforma Blip).
 
-O sistema recebe mensagens via webhook, classifica a intenção do usuário com **Structured Outputs**, aplica **Guardrails**, responde dúvidas de políticas usando **RAG** sobre arquivos Markdown, consulta pedidos em um ERP simulado via **Function Calling (Tools)** e realiza **Human Handoff** automático com resumo estruturado da conversa.
+O sistema recebe mensagens via webhook, classifica a intenção do usuário com **Structured Outputs**, aplica **Guardrails** e proteção contra **Prompt Injection**, responde dúvidas de políticas usando **RAG** sobre arquivos Markdown, consulta pedidos em um ERP simulado via **Function Calling (Tools)** e realiza **Human Handoff** automático com resumo estruturado da conversa.
 
 ---
 
@@ -10,14 +12,15 @@ O sistema recebe mensagens via webhook, classifica a intenção do usuário com 
 
 ```mermaid
 flowchart TD
-    A["POST /webhook/message"] --> B{"Sessão em HUMAN_HANDOFF?"}
+    A["POST /webhook/message"] --> Auth{"API Key / HMAC + Idempotência"}
+    Auth --> B{"Sessão em HUMAN_HANDOFF?"}
     B -- "Sim" --> C["Retorna aviso imediato sem acionar LLM"]
-    B -- "Não" --> D["Router / Classificador de Intenção + Guardrails"]
+    B -- "Não" --> D["Router / Classificador de Intenção + Guardrails + Anti-Injection"]
 
     D --> E{"Intenção / Sentimento"}
     E -- "SAUDACAO" --> S["Resposta de boas-vindas + Menu"]
-    E -- "DUVIDA_POLITICA" --> G["Pipeline RAG: Busca em /docs/*.md"]
-    E -- "CONSULTA_TRANSACIONAL" --> H["Pipeline Tools: Function Calling mock_erp"]
+    E -- "DUVIDA_POLITICA" --> G["Pipeline RAG: Busca Semântica em /docs/*.md"]
+    E -- "CONSULTA_TRANSACIONAL" --> H["Pipeline Tools: Function Calling mock_erp + Histórico"]
     E -- "FORA_DE_ESCOPO" --> F["Bloqueio Guardrail + Incrementa Fallback"]
     E -- "RECLAMACAO_CRITICA / PEDIDO_HUMANO / FRUSTRADO" --> I["Aciona Human Handoff"]
 
@@ -33,18 +36,27 @@ flowchart TD
 
     I --> O["Status = HUMAN_HANDOFF + Gera HandoffSummary"]
 
-    S & K & L & N & O & C --> P["Persiste turno no SQLite + Retorna JSON com Telemetria"]
+    S & K & L & N & O & C --> P["Persiste no SQLite (WAL + LGPD Masking) + Telemetria (Latência & Tokens)"]
 ```
+
+---
+
+## Diferenciais de Engenharia & Produção
+
+- **RAG com Indexação em Lote & Cache SHA-256:** Divide `/docs/*.md` por seções `##`, gera todos os embeddings em uma única requisição batch (`text-embedding-004`) e reutiliza `docs_embeddings.json` enquanto os documentos não mudarem.
+- **Concorrência Segura & Idempotência Omnichannel:** Endpoints FastAPI assíncronos, SQLite configurado com `PRAGMA journal_mode=WAL`, lock exclusivo por `session_id` (evitando *race conditions* em rajadas de mensagens) e deduplicação automática via `message_id`.
+- **Resiliência (Retry + Circuit Breaker):** Retentativas automáticas com *exponential backoff* para erros transitórios (`429`/`503`) e degradação graciosa para `HUMAN_HANDOFF` caso o provedor de IA fique indisponível.
+- **Segurança & LGPD por Padrão:** Mascaramento automático de CPF, cartões e e-mails antes de persistir mensagens/resumos, defesa contra *Prompt Injection* e suporte opcional a autenticação por `X-API-Key` e assinatura `X-Webhook-Signature` (`HMAC-SHA256`).
+- **Telemetria Completa por Turno:** Rastreamento de intenção, confiança, pipeline acionado, documento fonte, contador de fallbacks, latência (`latency_ms`) e consumo detalhado de tokens (`prompt_tokens`, `completion_tokens`, `total_tokens`).
 
 ---
 
 ## Stack Tecnológica
 
 - **API & Web:** FastAPI + Uvicorn + Pydantic v2 (`pydantic-settings`)
-- **IA Generativa:** `google-genai` (`gemini-2.5-flash` para raciocínio/Structured Outputs/Tools e `text-embedding-004` para embeddings)
-- **RAG Leve:** Chunking por seções `##` em `/docs/*.md`, cache local em JSON (`docs_embeddings.json` validado por hash SHA-256) e similaridade de cosseno via `numpy`
-- **Persistência de Sessão:** SQLite nativo (`sessions` e `messages`)
-- **Qualidade & Containers:** `pytest`, `httpx`, `ruff`, `Dockerfile` e `docker-compose.yml`
+- **IA Generativa:** `google-genai` (`gemini-2.5-flash` e `text-embedding-004`)
+- **Persistência:** SQLite nativo em modo WAL (`sessions`, `messages`, `processed_webhooks`)
+- **Qualidade, CI & Containers:** `pytest`, `httpx`, `ruff`, GitHub Actions, `Dockerfile` e `docker-compose.yml`
 
 ---
 
@@ -87,7 +99,7 @@ docker compose up --build
 
 ---
 
-## Executando os Testes Automatizados
+## Executando os Testes Automatizados & Lint
 
 Toda a suíte `pytest` utiliza mocks determinísticos para a API do Gemini e banco SQLite isolado por teste:
 
@@ -100,14 +112,15 @@ ruff check .
 
 ## Exemplos de Uso (`cURL`)
 
-### 1. Saudação Inicial
+### 1. Saudação Inicial (com `message_id` idempotente opcional)
 ```bash
 curl -X POST http://127.0.0.1:8000/webhook/message \
   -H "Content-Type: application/json" \
   -d '{
     "session_id": "5511999990001",
     "user_name": "Maria",
-    "message": "Oi, tudo bem?"
+    "message": "Oi, tudo bem?",
+    "message_id": "msg-001"
   }'
 ```
 

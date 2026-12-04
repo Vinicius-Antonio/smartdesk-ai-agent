@@ -1,4 +1,4 @@
-"""Pipeline RAG leve sobre arquivos Markdown em /docs com cache local de embeddings."""
+"""Pipeline RAG leve sobre arquivos Markdown em /docs com batching e cache local."""
 
 import hashlib
 import json
@@ -9,6 +9,8 @@ from typing import Any
 import numpy as np
 from google import genai
 from google.genai import types
+
+from app.security import call_with_retry, extract_token_usage, sanitize_for_llm
 
 RAG_SYSTEM_PROMPT = (
     "Você é um assistente de atendimento ao cliente. "
@@ -76,7 +78,7 @@ def split_markdown_sections(filename: str, text: str) -> list[tuple[str, str]]:
 
 
 class KnowledgeBaseRAG:
-    """Indexador e buscador semântico para a base de conhecimento em Markdown."""
+    """Indexador em lote e buscador semântico para a base de conhecimento em Markdown."""
 
     def __init__(
         self,
@@ -86,6 +88,7 @@ class KnowledgeBaseRAG:
         generation_model: str = "gemini-2.5-flash",
         embedding_model: str = "text-embedding-004",
         similarity_threshold: float = 0.55,
+        max_retries: int = 2,
     ) -> None:
         self.client = client
         self.docs_dir = Path(docs_dir)
@@ -93,7 +96,9 @@ class KnowledgeBaseRAG:
         self.generation_model = generation_model
         self.embedding_model = embedding_model
         self.similarity_threshold = similarity_threshold
+        self.max_retries = max_retries
         self.chunks: list[DocumentChunk] = []
+        self.last_usage: tuple[int, int, int] = (0, 0, 0)
 
     def _compute_docs_hash(self, md_files: list[Path]) -> str:
         """Gera hash SHA-256 determinístico do conteúdo atual de `/docs/*.md`."""
@@ -103,15 +108,26 @@ class KnowledgeBaseRAG:
             hasher.update(path.read_bytes())
         return hasher.hexdigest()
 
-    def _embed_text(self, text: str) -> list[float]:
-        """Solicita o vetor de embedding para um texto via API Gemini."""
+    def _embed_texts(self, texts: list[str]) -> list[list[float]]:
+        """Solicita vetores de embedding em lote (uma única requisição HTTP) via API Gemini."""
+        if not texts:
+            return []
         if self.client is None:
             raise RuntimeError("Cliente Gemini não configurado para gerar embeddings.")
-        result = self.client.models.embed_content(
-            model=self.embedding_model,
-            contents=text,
+        client = self.client
+        payload: str | list[str] = texts[0] if len(texts) == 1 else texts
+        result = call_with_retry(
+            lambda: client.models.embed_content(
+                model=self.embedding_model,
+                contents=payload,
+            ),
+            max_retries=self.max_retries,
         )
-        return list(result.embeddings[0].values)
+        return [list(item.values) for item in result.embeddings]
+
+    def _embed_text(self, text: str) -> list[float]:
+        """Solicita o vetor de embedding para um único texto."""
+        return self._embed_texts([text])[0]
 
     def _load_from_cache(self, expected_hash: str) -> bool:
         """Carrega chunks e embeddings do disco se o hash dos arquivos coincidir."""
@@ -138,6 +154,7 @@ class KnowledgeBaseRAG:
 
     def _save_to_cache(self, docs_hash: str) -> None:
         """Persiste os embeddings calculados em JSON local para reuso entre inicializações."""
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "docs_hash": docs_hash,
             "chunks": [
@@ -156,7 +173,7 @@ class KnowledgeBaseRAG:
         )
 
     def load_or_build_index(self) -> int:
-        """Carrega o índice de embeddings do cache ou indexa `/docs/*.md`."""
+        """Carrega o índice do cache ou indexa todos os trechos de `/docs/*.md` em lote."""
         if not self.docs_dir.exists():
             self.chunks = []
             return 0
@@ -174,21 +191,26 @@ class KnowledgeBaseRAG:
             self.chunks = []
             return 0
 
-        indexed_chunks: list[DocumentChunk] = []
+        raw_sections: list[tuple[str, str, str]] = []
+        texts_to_embed: list[str] = []
         for path in md_files:
             content = path.read_text(encoding="utf-8")
             for section_title, section_body in split_markdown_sections(path.name, content):
-                vector = self._embed_text(f"{path.name} - {section_title}\n{section_body}")
-                indexed_chunks.append(
-                    DocumentChunk(
-                        source_document=path.name,
-                        section_title=section_title,
-                        content=section_body,
-                        embedding=vector,
-                    )
-                )
+                raw_sections.append((path.name, section_title, section_body))
+                texts_to_embed.append(f"{path.name} - {section_title}\n{section_body}")
 
-        self.chunks = indexed_chunks
+        vectors = self._embed_texts(texts_to_embed)
+        self.chunks = [
+            DocumentChunk(
+                source_document=doc_name,
+                section_title=section_title,
+                content=section_body,
+                embedding=vector,
+            )
+            for (doc_name, section_title, section_body), vector in zip(
+                raw_sections, vectors, strict=True
+            )
+        ]
         self._save_to_cache(docs_hash)
         return len(self.chunks)
 
@@ -207,6 +229,7 @@ class KnowledgeBaseRAG:
 
     def answer_question(self, query: str) -> RagAnswer | None:
         """Busca contexto relevante e gera resposta ancorada; retorna `None` abaixo do limiar."""
+        self.last_usage = (0, 0, 0)
         matches = self.retrieve(query, top_k=2)
         if not matches:
             return None
@@ -227,21 +250,28 @@ class KnowledgeBaseRAG:
 
         if self.client is None:
             raise RuntimeError("Cliente Gemini não configurado para gerar resposta RAG.")
+        client = self.client
 
+        safe_query = sanitize_for_llm(query)
         prompt = (
             f"Contexto recuperado da base de conhecimento:\n{context_blocks}\n\n"
-            f"Pergunta do cliente: {query}\n\n"
+            f"Pergunta do cliente:\n{safe_query}\n\n"
             f"Responda de forma clara e objetiva citando explicitamente o documento fonte "
             f"({best_chunk.source_document})."
         )
-        response = self.client.models.generate_content(
-            model=self.generation_model,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=RAG_SYSTEM_PROMPT,
-                temperature=0.1,
+        response = call_with_retry(
+            lambda: client.models.generate_content(
+                model=self.generation_model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=RAG_SYSTEM_PROMPT,
+                    temperature=0.1,
+                ),
             ),
+            max_retries=self.max_retries,
         )
+        self.last_usage = extract_token_usage(response)
+
         reply_text = (response.text or "").strip()
         if best_chunk.source_document not in reply_text:
             reply_text = f"{reply_text}\n\nFonte: {best_chunk.source_document}".strip()

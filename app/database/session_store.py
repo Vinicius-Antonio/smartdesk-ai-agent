@@ -1,4 +1,4 @@
-"""Gerenciador SQLite para sessões, status de atendimento, fallbacks e histórico."""
+"""Gerenciador SQLite (modo WAL + idempotência) para sessões, fallbacks e histórico."""
 
 import sqlite3
 from collections.abc import Iterator
@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal
 
-from app.schemas.chat import SessionMessage
+from app.schemas.chat import SessionMessage, WebhookResponse
 
 SessionStatus = Literal["BOT", "HUMAN_HANDOFF"]
 
@@ -28,7 +28,7 @@ def _utc_now_iso() -> str:
 
 
 class SessionStore:
-    """CRUD síncrono em SQLite para controle de estado e histórico conversacional."""
+    """CRUD em SQLite com modo WAL, busy_timeout e tabela de idempotência de webhooks."""
 
     def __init__(self, db_path: str) -> None:
         self.db_path = db_path
@@ -40,13 +40,14 @@ class SessionStore:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        """Abre conexão SQLite com row_factory e commit/rollback automático."""
+        """Abre conexão SQLite com WAL/busy_timeout e commit/rollback automático."""
         if self._memory_conn is not None:
             conn = self._memory_conn
             should_close = False
         else:
-            conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
             conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 5000")
             should_close = True
         try:
             yield conn
@@ -59,8 +60,11 @@ class SessionStore:
                 conn.close()
 
     def init_db(self) -> None:
-        """Cria as tabelas `sessions` e `messages` caso ainda não existam."""
+        """Configura WAL e cria as tabelas `sessions`, `messages` e `processed_webhooks`."""
         with self._connect() as conn:
+            if self._memory_conn is None:
+                conn.execute("PRAGMA journal_mode = WAL")
+                conn.execute("PRAGMA synchronous = NORMAL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS sessions (
@@ -88,6 +92,44 @@ class SessionStore:
                 CREATE INDEX IF NOT EXISTS idx_messages_session_id
                 ON messages(session_id, id)
                 """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS processed_webhooks (
+                    message_id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    response_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+
+    def get_cached_webhook_response(self, message_id: str) -> WebhookResponse | None:
+        """Retorna resposta já processada para um `message_id` repetido (idempotência)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT response_json FROM processed_webhooks WHERE message_id = ?",
+                (message_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            return WebhookResponse.model_validate_json(row["response_json"])
+
+    def save_webhook_response(
+        self,
+        message_id: str,
+        session_id: str,
+        response: WebhookResponse,
+    ) -> None:
+        """Registra o resultado de um `message_id` para evitar reprocessamento futuro."""
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO processed_webhooks (message_id, session_id, response_json, created_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (message_id, session_id, response.model_dump_json(), now),
             )
 
     def get_or_create_session(self, session_id: str) -> SessionRecord:
@@ -243,10 +285,11 @@ class SessionStore:
             )
 
     def reset_session(self, session_id: str) -> SessionRecord:
-        """Reinicia uma sessão para `BOT`, zerando fallbacks e limpando mensagens."""
+        """Reinicia uma sessão para `BOT`, zerando fallbacks e limpando mensagens e idempotência."""
         now = _utc_now_iso()
         with self._connect() as conn:
             conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+            conn.execute("DELETE FROM processed_webhooks WHERE session_id = ?", (session_id,))
             conn.execute(
                 """
                 INSERT INTO sessions (session_id, status, fallback_count, updated_at)
