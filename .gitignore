@@ -1,0 +1,35 @@
+# Ambientes virtuais
+.venv/
+venv/
+ENV/
+
+# Bytecode Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Pacotes e builds
+build/
+dist/
+*.egg-info/
+
+# Variáveis de ambiente locais
+.env
+.env.local
+
+# Banco SQLite e artefatos de cache local
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+docs_embeddings.json
+
+# Testes e cobertura
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# IDEs
+.vscode/
+.idea/
